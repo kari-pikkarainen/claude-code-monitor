@@ -1,0 +1,21 @@
+Every 2.0s: cat /Users/[user]/.ai-tools-monitor/live_stats_20251023-094140.json | python3 -m json.tool 2>/dev/null                                                 [user].local: 12:12:26
+                                                                                                                                                                            in 0.050s (0)
+{
+    "session_id": "20251023-094140",
+    "status": "running",
+    "start_time": "2025-10-23T09:41:40-07:00",
+    "working_directory": "/Users/[user]/[project]",
+    "git_branch": "main",
+    "duration_seconds": 9043,
+    "files_changed": 3,
+    "git_changes": {
+        "files_changed": 3,
+        "stats": "3 files changed, 52 insertions(+), 28 deletions(-)"
+    },
+    "recent_changes": [
+        "frontend/package.json",
+        "frontend/src/components/CustomerOrder.tsx",
+        "README.md",
+    ],
+    "last_update": "2025-10-23T12:12:23-07:00"
+}

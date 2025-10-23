@@ -1,0 +1,247 @@
+#!/bin/bash
+# claude-monitor (fixed with better filtering)
+
+LOGDIR="$HOME/.ai-tools-monitor"
+mkdir -p "$LOGDIR"
+SESSION_ID=$(date +%Y%m%d-%H%M%S)
+SESSION_LOG="$LOGDIR/session_${SESSION_ID}.json"
+FSWATCH_LOG="$LOGDIR/changes_${SESSION_ID}.log"
+LIVE_STATS="$LOGDIR/live_stats_${SESSION_ID}.json"
+
+START_TIME=$(date -Iseconds)
+WORKING_DIR=$(pwd)
+
+# Get initial git state
+if git rev-parse --git-dir > /dev/null 2>&1; then
+    GIT_BRANCH=$(git branch --show-current 2>/dev/null)
+    INITIAL_COMMIT=$(git rev-parse HEAD 2>/dev/null)
+else
+    GIT_BRANCH=""
+    INITIAL_COMMIT=""
+fi
+
+cat > "$LIVE_STATS" << EOF
+{
+  "session_id": "$SESSION_ID",
+  "status": "running",
+  "start_time": "$START_TIME",
+  "working_directory": "$WORKING_DIR",
+  "git_branch": "$GIT_BRANCH",
+  "files_changed": 0,
+  "recent_changes": [],
+  "last_update": "$START_TIME"
+}
+EOF
+
+# Start fswatch with better exclusions
+if command -v fswatch &> /dev/null; then
+    fswatch -r . \
+            --exclude '\.git' \
+            --exclude 'node_modules' \
+            --exclude '__pycache__' \
+            --exclude '\.ai-tools-monitor' \
+            --exclude '\.DS_Store' \
+            --exclude 'test-.*\.db$' \
+            --exclude '\.db-journal$' \
+            --exclude '\.tsbuildinfo$' \
+            --exclude '\.swp$' \
+            --exclude '\.tmp$' \
+            2>/dev/null > "$FSWATCH_LOG" &
+    FSWATCH_PID=$!
+fi
+
+# Background stats updater
+if [ ! -z "$FSWATCH_PID" ]; then
+    (
+        while kill -0 $FSWATCH_PID 2>/dev/null; do
+            sleep 3
+            
+            if [ -f "$FSWATCH_LOG" ]; then
+                # Count unique files
+                UNIQUE_FILES=$(sort -u "$FSWATCH_LOG" | wc -l | tr -d ' ')
+                
+                # Get recent changes with better error handling
+                RECENT_CHANGES=$(sort -u "$FSWATCH_LOG" | tail -10 | python3 -c "
+import sys, json, os
+
+changes = []
+base_dir = '$WORKING_DIR'
+
+for line in sys.stdin:
+    try:
+        filepath = line.strip()
+        if not filepath:
+            continue
+        
+        # Make path relative to working directory
+        if filepath.startswith(base_dir):
+            rel_path = filepath[len(base_dir):].lstrip('/')
+        else:
+            rel_path = filepath
+        
+        # Skip certain patterns even if they got through
+        if any(pattern in rel_path for pattern in ['test-', '.db-journal', '.tsbuildinfo']):
+            continue
+            
+        changes.append(rel_path)
+    except Exception as e:
+        pass  # Skip problematic lines
+
+print(json.dumps(changes[-10:]))  # Last 10 valid changes
+" 2>/dev/null)
+                
+                # Git stats
+                if [ ! -z "$GIT_BRANCH" ]; then
+                    GIT_STATS=$(git diff --shortstat 2>/dev/null | sed 's/^[[:space:]]*//')
+                    FILES_IN_GIT=$(git diff --name-only 2>/dev/null | wc -l | tr -d ' ')
+                else
+                    GIT_STATS=""
+                    FILES_IN_GIT="0"
+                fi
+                
+                cat > "$LIVE_STATS" << EOF
+{
+  "session_id": "$SESSION_ID",
+  "status": "running",
+  "start_time": "$START_TIME",
+  "working_directory": "$WORKING_DIR",
+  "git_branch": "$GIT_BRANCH",
+  "duration_seconds": $(($(date +%s) - $(date -jf "%Y-%m-%dT%H:%M:%S" "${START_TIME%+*}" +%s 2>/dev/null || date -d "${START_TIME%+*}" +%s 2>/dev/null))),
+  "files_changed": $UNIQUE_FILES,
+  "git_changes": {
+    "files_changed": $FILES_IN_GIT,
+    "stats": "$GIT_STATS"
+  },
+  "recent_changes": $RECENT_CHANGES,
+  "last_update": "$(date -Iseconds)"
+}
+EOF
+            fi
+        done
+    ) &
+    STATS_UPDATER_PID=$!
+fi
+
+# Run claude
+claude "$@"
+EXIT_CODE=$?
+
+# Cleanup
+if [ ! -z "$FSWATCH_PID" ]; then
+    kill $FSWATCH_PID 2>/dev/null
+    wait $FSWATCH_PID 2>/dev/null
+fi
+
+if [ ! -z "$STATS_UPDATER_PID" ]; then
+    kill $STATS_UPDATER_PID 2>/dev/null
+    wait $STATS_UPDATER_PID 2>/dev/null
+fi
+
+END_TIME=$(date -Iseconds)
+DURATION=$(($(date +%s) - $(date -jf "%Y-%m-%dT%H:%M:%S" "${START_TIME%+*}" +%s 2>/dev/null || date -d "${START_TIME%+*}" +%s 2>/dev/null)))
+
+# Final stats - filter out temp files
+if [ -f "$FSWATCH_LOG" ]; then
+    FILES_TOUCHED=$(sort -u "$FSWATCH_LOG" | \
+                    grep -v 'test-.*\.db$' | \
+                    grep -v '\.db-journal$' | \
+                    grep -v '\.tsbuildinfo$' | \
+                    wc -l | tr -d ' ')
+    
+    # Get categorized file list
+    ALL_FILES=$(sort -u "$FSWATCH_LOG" | \
+                grep -v 'test-.*\.db$' | \
+                grep -v '\.db-journal$' | \
+                grep -v '\.tsbuildinfo$' | \
+                python3 -c "
+import sys, json, os
+from collections import defaultdict
+
+files = []
+by_type = defaultdict(int)
+base_dir = '$WORKING_DIR'
+
+for line in sys.stdin:
+    filepath = line.strip()
+    if not filepath:
+        continue
+    
+    # Make relative
+    if filepath.startswith(base_dir):
+        rel_path = filepath[len(base_dir):].lstrip('/')
+    else:
+        rel_path = filepath
+    
+    files.append(rel_path)
+    
+    # Count by extension
+    ext = os.path.splitext(rel_path)[1] or 'no_ext'
+    by_type[ext] += 1
+
+result = {
+    'files': files,
+    'by_extension': dict(by_type),
+    'total': len(files)
+}
+
+print(json.dumps(result))
+" 2>/dev/null)
+else
+    FILES_TOUCHED="0"
+    ALL_FILES='{"files": [], "by_extension": {}, "total": 0}'
+fi
+
+# Git final stats
+if [ ! -z "$GIT_BRANCH" ]; then
+    GIT_FINAL_STATS=$(git diff --shortstat 2>/dev/null)
+    GIT_FILES_CHANGED=$(git diff --name-only 2>/dev/null | wc -l | tr -d ' ')
+    
+    GIT_DIFF_FILES=$(git diff --name-status 2>/dev/null | python3 -c "
+import sys, json
+files = []
+for line in sys.stdin:
+    parts = line.strip().split('\t')
+    if len(parts) == 2:
+        status_map = {'M': 'modified', 'A': 'added', 'D': 'deleted', 'R': 'renamed'}
+        files.append({'file': parts[1], 'status': status_map.get(parts[0], parts[0])})
+print(json.dumps(files))
+" 2>/dev/null)
+else
+    GIT_FINAL_STATS=""
+    GIT_FILES_CHANGED="0"
+    GIT_DIFF_FILES="[]"
+fi
+
+cat > "$SESSION_LOG" << EOF
+{
+  "session_id": "$SESSION_ID",
+  "status": "completed",
+  "start_time": "$START_TIME",
+  "end_time": "$END_TIME",
+  "duration_seconds": $DURATION,
+  "command": "claude $*",
+  "working_directory": "$WORKING_DIR",
+  "git": {
+    "branch": "$GIT_BRANCH",
+    "files_changed": $GIT_FILES_CHANGED,
+    "stats": "$GIT_FINAL_STATS",
+    "file_details": $GIT_DIFF_FILES
+  },
+  "exit_code": $EXIT_CODE,
+  "filesystem": $ALL_FILES,
+  "logs": {
+    "raw_events": "$FSWATCH_LOG",
+    "session_summary": "$SESSION_LOG"
+  }
+}
+EOF
+
+echo ""
+echo "📊 Claude Session Complete"
+echo "Duration: ${DURATION}s"
+echo "Files touched: $FILES_TOUCHED"
+[ ! -z "$GIT_FINAL_STATS" ] && echo "Git: $GIT_FINAL_STATS"
+echo "Logs: $LOGDIR"
+
+rm -f "$LIVE_STATS"
+exit $EXIT_CODE
