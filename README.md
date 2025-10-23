@@ -28,8 +28,8 @@ Claude Monitor wraps the `claude` command-line interface to provide detailed obs
 
 1. Clone this repository:
 ```bash
-git clone <repository-url>
-cd claude-monitor
+git clone https://github.com/kari-pikkarainen/claude-code-monitor.git
+cd claude-code-monitor
 ```
 
 2. Make scripts executable:
